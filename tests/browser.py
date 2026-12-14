@@ -9,7 +9,18 @@ import sys
 from urllib.parse import urlsplit
 
 
+class FastHTTPServer(HTTPServer):
+    def server_bind(self):
+        # Avoid slow reverse-DNS getfqdn() lookups on loopback in CI runners.
+        super(HTTPServer, self).server_bind()
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+
 class Browser(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
     def do_GET(self):
         self.protocol_version = "HTTP/1.1"
         if self.path == '/json/list':
@@ -45,11 +56,12 @@ class Browser(BaseHTTPRequestHandler):
         target = f'https://{url.netloc}/passport/v1/auth/cas?sfDomain=sso&ticket=fixture'
         data = json.dumps(dict(method="Fetch.requestPaused", params=dict(requestId="i", request=dict(url=target)))).encode()
         self.wfile.write(bytes([129, 126]) + len(data).to_bytes(2, "big") + data)
+        self.wfile.flush()
         self.close_connection = True
 
 
 if __name__ == "__main__":
     path = next(Path(s.split("=", 1)[1]) for s in sys.argv if s.startswith("--user-data-dir="))
-    with HTTPServer(("127.0.0.1", 0), Browser) as server:
+    with FastHTTPServer(("127.0.0.1", 0), Browser) as server:
         (path / "DevToolsActivePort").write_text(str(server.server_port) + "\n")
         server.serve_forever()

@@ -138,8 +138,8 @@ impl Ssl {
             // NO_EXTENDED_MASTER_SECRET | NO_QUERY_MTU | NO_TICKET | NO_RENEGOTIATION
             (a.SSL_set_options)(ssl, 1 | (1 << 12) | (1 << 14) | (1 << 30));
             ensure!(
-                (a.SSL_ctrl)(ssl, 123, DTLS12.into(), null_mut()) == 1
-                    && (a.SSL_ctrl)(ssl, 124, DTLS12.into(), null_mut()) == 1,
+                (a.SSL_ctrl)(ssl, 123, DTLS12 as c_long, null_mut()) == 1
+                    && (a.SSL_ctrl)(ssl, 124, DTLS12 as c_long, null_mut()) == 1,
                 "DTLS version"
             );
             (a.SSL_ctrl)(ssl, 17, 1500, null_mut());
