@@ -260,6 +260,8 @@ pub async fn start(c: &Config, path: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    crate::windows::detach_daemon(&mut cmd);
     let mut child = cmd
         .args(["serve", "--config"])
         .arg(path)

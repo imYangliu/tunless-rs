@@ -11,10 +11,33 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree},
+    Foundation::{
+        CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    },
     Security::{Authorization::*, Cryptography::*, *},
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::{
+        Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+        Threading::{
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken,
+        },
+    },
 };
+
+pub fn detach_daemon(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    // Prevent background `serve` from inheriting caller stdio pipes (e.g. scripts/tests).
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: clearing HANDLE_FLAG_INHERIT on current std handles keeps them usable
+        // in this process while preventing child processes from holding caller pipes open.
+        unsafe {
+            let h = GetStdHandle(id);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
 
 fn sid_string(sid: PSID) -> Result<String> {
     // SAFETY: callers keep the token buffer or security descriptor alive through conversion.
@@ -97,7 +120,19 @@ pub fn server(path: &str, first: bool) -> Result<NamedPipeServer> {
 }
 pub async fn dial(path: &str) -> Result<Stream> {
     let me = owner()?;
-    let client = ClientOptions::new().open(name(path, &me))?;
+    let pipe_name = name(path, &me);
+    let client = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match ClientOptions::new().open(&pipe_name) {
+                Ok(c) => return Ok::<_, io::Error>(c),
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await??;
     // SAFETY: GetSecurityInfo returns the SID within the descriptor. Copy before freeing.
     unsafe {
         let mut sd = null_mut();
