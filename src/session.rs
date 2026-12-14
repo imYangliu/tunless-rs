@@ -1,3 +1,4 @@
+use crate::failure::Failure;
 use crate::{auth::Store, config::*, routing::Route, tunnel::Tunnel};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -123,11 +124,59 @@ impl Connection {
         Ok(())
     }
 }
-#[derive(Default)]
+#[derive(Clone, serde::Serialize)]
+struct State {
+    state: &'static str,
+    since: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_at: Option<chrono::DateTime<chrono::Utc>>,
+    attempt: u32,
+}
+impl State {
+    fn new(state: &'static str) -> Self {
+        Self {
+            state,
+            since: chrono::Utc::now(),
+            reason: "",
+            retry_at: None,
+            attempt: 0,
+        }
+    }
+    fn failed(kind: Failure, attempt: u32, automatic: bool) -> Self {
+        let mut s = Self::new(match kind {
+            Failure::LoginRequired | Failure::Challenge => "login_required",
+            Failure::Offline => "offline",
+            Failure::Network | Failure::Timeout if automatic => "reconnecting",
+            _ => "failed",
+        });
+        s.reason = if kind == Failure::Offline {
+            "network"
+        } else {
+            kind.code()
+        };
+        s.attempt = attempt;
+        if s.state == "reconnecting" {
+            let delay = (1i64 << attempt.min(6)).min(60);
+            s.retry_at = Some(s.since + chrono::Duration::seconds(delay));
+        }
+        s
+    }
+}
 struct Slot {
     current: Mutex<Option<Arc<Session>>>,
-    status: RwLock<(&'static str, String)>,
+    status: RwLock<State>,
+    changed: tokio::sync::Notify,
+    generation: RwLock<CancellationToken>,
     stats: Arc<Traffic>,
+}
+impl Slot {
+    fn invalidate(&self) {
+        let mut generation = self.generation.write().unwrap();
+        generation.cancel();
+        *generation = CancellationToken::new();
+    }
 }
 pub enum Backend {
     Cisco(Box<Tunnel>),
@@ -143,7 +192,7 @@ impl Session {
         p: &Profile,
         password: &str,
         fresh: bool,
-        cookie: &str,
+        cookie: Option<&crate::auth::Cookie>,
     ) -> Result<Self> {
         if p.protocol == "atrust" {
             let a = crate::atrust::Client::start(name, p, password, fresh).await?;
@@ -172,6 +221,7 @@ impl Session {
     }
 }
 pub struct Runtime {
+    offline: std::sync::atomic::AtomicBool,
     pub c: Config,
     slots: BTreeMap<String, Arc<Slot>>,
     pub stop: CancellationToken,
@@ -191,13 +241,17 @@ impl Runtime {
                 (
                     n.clone(),
                     Arc::new(Slot {
-                        status: RwLock::new(("idle", started.clone())),
-                        ..Default::default()
+                        status: RwLock::new(State::new("idle")),
+                        current: Mutex::default(),
+                        changed: Default::default(),
+                        generation: Default::default(),
+                        stats: Default::default(),
                     }),
                 )
             })
             .collect();
         Self {
+            offline: Default::default(),
             slots,
             c,
             stop: CancellationToken::new(),
@@ -205,40 +259,51 @@ impl Runtime {
             addresses,
         }
     }
-    fn mark(&self, n: &str, state: &'static str) {
-        let now = chrono::Utc::now().to_rfc3339();
-        *self.slots[n].status.write().unwrap() = (state, now.clone());
+    fn set(&self, n: &str, s: State) {
+        let slot = &self.slots[n];
+        let now = s.since;
+        let state = s.state;
+        let reason = s.reason;
+        *slot.status.write().unwrap() = s;
+        slot.changed.notify_one();
         let path = log_path(&self.c);
         if path.metadata().is_ok_and(|m| m.len() > 1048576) {
             let _ = std::fs::rename(&path, path.with_extension("old"));
         }
         if let Ok(mut f) = private_file(&path, true) {
-            let _ = writeln!(f, "{}", json!({"time":now,"profile":n,"state":state}));
+            let _ = writeln!(
+                f,
+                "{}",
+                json!({"time":now,"profile":n,"state":state,"reason":reason})
+            );
         }
     }
     pub fn status(&self) -> Value {
         let mut profiles = json!({});
         let mut details = json!({});
         for (n, slot) in &self.slots {
-            let (state, since) = slot.status.read().unwrap().clone();
-            profiles[n] = json!(state);
-            details[n] = json!({"state":state,"since":since,"protocol":self.c.profiles[n].protocol,"traffic":slot.stats.snapshot()});
+            let status = slot.status.read().unwrap();
+            profiles[n] = json!(status.state);
+            details[n] = json!(*status);
+            details[n]["traffic"] = slot.stats.snapshot();
+            details[n]["protocol"] = json!(self.c.profiles[n].protocol);
         }
         json!({"implementation":"rust","version":crate::VERSION,"profiles":profiles,"details":details,"listeners":self.addresses,"started_at":self.started})
     }
     pub async fn reset(&self, n: &str, action: &str) -> Result<()> {
         let p = self.c.profile(n)?;
+        self.slots[n].invalidate();
         let mut current = self.slots[n].current.lock().await;
         if let Some(s) = current.take() {
             s.closed.cancel();
         }
-        self.mark(
+        self.set(
             n,
-            if action == "pause" {
-                "disconnected"
-            } else {
-                "idle"
-            },
+            State::new(match action {
+                "pause" => "disconnected",
+                "logout" => "logged_out",
+                _ => "idle",
+            }),
         );
         if action == "logout" {
             for i in 0..20 {
@@ -259,7 +324,7 @@ impl Runtime {
         pass: &str,
         fresh: bool,
     ) -> Result<Arc<Session>> {
-        self.get_with_cookie(n, mode, pass, fresh, "").await
+        self.get_with_cookie(n, mode, pass, fresh, None).await
     }
     pub async fn get_with_cookie(
         self: &Arc<Self>,
@@ -267,10 +332,11 @@ impl Runtime {
         mode: &str,
         pass: &str,
         fresh: bool,
-        cookie: &str,
+        cookie: Option<&crate::auth::Cookie>,
     ) -> Result<Arc<Session>> {
         self.c.profile(n)?;
         if !fresh
+            && !self.offline.load(std::sync::atomic::Ordering::Acquire)
             && let Ok(cur) = self.slots[n].current.try_lock()
             && let Some(t) = cur.as_ref()
             && !t.closed.is_cancelled()
@@ -282,21 +348,70 @@ impl Runtime {
         let name = n.to_owned();
         let mode = mode.to_owned();
         let pass = pass.to_owned();
-        let cookie = cookie.to_owned();
-        tokio::spawn(async move { rt.initialize(&name, &mode, &pass, fresh, &cookie).await })
-            .await?
+        let cookie = cookie.cloned();
+        tokio::spawn(async move {
+            rt.initialize(&name, &mode, &pass, fresh, cookie.as_ref())
+                .await
+        })
+        .await?
     }
-    pub async fn recover(self: Arc<Self>, n: String) {
-        let mut delay = 1;
-        loop {
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-            if self.slots[&n].status.read().unwrap().0 == "reconnecting"
-                && self.initialize(&n, "recover", "", false, "").await.is_err()
-            {
-                delay = (delay * 2).min(60);
+    pub async fn network_changed(&self, online: bool) {
+        self.offline
+            .store(!online, std::sync::atomic::Ordering::Release);
+        for (n, slot) in &self.slots {
+            if !online {
+                slot.invalidate();
+            }
+            let mut cur = slot.current.lock().await;
+            let state = slot.status.read().unwrap().state;
+            if !matches!(state, "ready" | "reconnecting" | "offline") {
                 continue;
             }
-            delay = 1;
+            if !online {
+                self.set(n, State::failed(Failure::Offline, 0, true));
+                continue;
+            }
+            if let Some(session) = cur.as_ref() {
+                match &session.backend {
+                    Backend::Cisco(t) => t.clear_dns(),
+                    Backend::Atrust(a) => a.clear_dns().await,
+                }
+                let p = &self.c.profiles[n];
+                let live = [&slot.stats.tcp, &slot.stats.udp, &slot.stats.echo]
+                    .iter()
+                    .any(|v| v.load(Relaxed) > 0);
+                if !session.closed.is_cancelled()
+                    && (live
+                        || p.password_env.is_empty()
+                            && p.cookie_env.is_empty()
+                            && p.auth_state_file.is_empty())
+                {
+                    if state != "ready" {
+                        self.set(n, State::new("ready"));
+                    }
+                    continue;
+                }
+            }
+            if let Some(t) = cur.take() {
+                t.closed.cancel();
+            }
+            let mut next = State::failed(Failure::Network, 0, true);
+            next.retry_at = Some(next.since);
+            self.set(n, next);
+        }
+    }
+    pub async fn recover(self: Arc<Self>, n: String) {
+        let slot = &self.slots[&n];
+        loop {
+            let retry = slot.status.read().unwrap().retry_at;
+            tokio::select! {
+                _=self.stop.cancelled()=>break,
+                _=slot.changed.notified()=>continue,
+                _=async{
+                    if let Some(at)=retry {tokio::time::sleep((at-chrono::Utc::now()).to_std().unwrap_or_default()).await;}
+                    else {std::future::pending::<()>().await;}
+                }=>{let _=self.initialize(&n,"recover","",false,None).await;}
+            }
         }
     }
     async fn initialize(
@@ -305,22 +420,31 @@ impl Runtime {
         mode: &str,
         pass: &str,
         fresh: bool,
-        cookie: &str,
+        cookie: Option<&crate::auth::Cookie>,
     ) -> Result<Arc<Session>> {
         let p = self.c.profile(n)?;
         let slot = &self.slots[n];
         let mut cur = slot.current.lock().await;
+        let prior = slot.status.read().unwrap().clone();
         if mode == "recover" {
             ensure!(
-                slot.status.read().unwrap().0 == "reconnecting",
+                prior.state == "reconnecting"
+                    && prior.retry_at.is_some_and(|at| at <= chrono::Utc::now()),
                 "recovery canceled"
-            )
+            );
         }
-        if mode == "dial" {
-            ensure!(
-                slot.status.read().unwrap().0 != "disconnected",
-                "VPN paused"
-            )
+        if mode == "dial" || mode == "ensure" {
+            match prior.state {
+                "disconnected" => bail!("VPN paused"),
+                "login_required" | "logged_out" => bail!(Failure::LoginRequired),
+                "reconnecting" => bail!(Failure::Network),
+                _ => (),
+            }
+        }
+        let generation = slot.generation.read().unwrap().clone();
+        if self.offline.load(std::sync::atomic::Ordering::Acquire) {
+            self.set(n, State::failed(Failure::Offline, 0, true));
+            bail!(Failure::Offline);
         }
         if let Some(t) = cur.as_ref()
             && !t.closed.is_cancelled()
@@ -331,26 +455,31 @@ impl Runtime {
         if let Some(s) = cur.take() {
             s.closed.cancel();
         }
-        self.mark(
-            n,
-            if mode == "recover" {
-                "reconnecting"
-            } else {
-                "connecting"
-            },
-        );
-        let r = timeout(
-            Duration::from_secs(60),
-            Session::open(n, p, pass, fresh, cookie),
-        )
-        .await
-        .context("VPN startup timed out")
-        .and_then(|x| x);
+        let attempt = if mode == "recover" {
+            prior.attempt.saturating_add(1)
+        } else {
+            0
+        };
+        let mut pending = State::new(if attempt == 0 {
+            "connecting"
+        } else {
+            "reconnecting"
+        });
+        pending.attempt = attempt;
+        if attempt > 0 {
+            pending.reason = prior.reason;
+        }
+        self.set(n, pending);
+        let r = tokio::select! {
+            biased;
+            _=generation.cancelled()=>{self.set(n,State::failed(Failure::Offline,0,true));bail!(Failure::Offline)},
+            result=timeout(Duration::from_secs(60),Session::open(n,p,pass,fresh,cookie))=>result.context("VPN startup timed out").and_then(|x|x)
+        };
         match r {
             Ok(s) => {
                 let s = Arc::new(s);
                 *cur = Some(s.clone());
-                self.mark(n, "ready");
+                self.set(n, State::new("ready"));
                 let runtime = Arc::downgrade(self);
                 let name = n.to_string();
                 let closed = s.closed.clone();
@@ -363,23 +492,24 @@ impl Runtime {
                             .as_ref()
                             .is_some_and(|s| token.ptr_eq(&Arc::downgrade(s)))
                         {
-                            current.take();
-                            rt.mark(&name, "reconnecting");
+                            let lost = current.take().unwrap();
+                            let kind = if rt.offline.load(Relaxed) {
+                                Failure::Offline
+                            } else if let Backend::Atrust(a) = &lost.backend {
+                                a.failure()
+                            } else {
+                                Failure::Network
+                            };
+                            rt.set(&name, State::failed(kind, 0, true));
                         }
                     }
                 });
                 Ok(s)
             }
             Err(e) => {
-                self.mark(
+                self.set(
                     n,
-                    if e.to_string().contains("login") {
-                        "login_required"
-                    } else if mode == "recover" {
-                        "reconnecting"
-                    } else {
-                        "failed"
-                    },
+                    State::failed(Failure::classify(&e), attempt, mode != "login"),
                 );
                 Err(e)
             }
@@ -389,7 +519,16 @@ impl Runtime {
         host(h)?;
         ensure!(port != 0, "invalid port");
         if via == "direct" {
-            let s = TcpStream::connect((h, port)).await?;
+            let s = if h.parse::<IpAddr>().is_ok() {
+                TcpStream::connect((h, port)).await?
+            } else {
+                let hosts = tokio::net::lookup_host((h, port))
+                    .await
+                    .context(Failure::Dns)?
+                    .collect::<Vec<_>>();
+                ensure!(!hosts.is_empty(), Failure::Dns);
+                TcpStream::connect(hosts.as_slice()).await?
+            };
             s.set_nodelay(true)?;
             return Ok(Connection {
                 stream: Box::new(s),
@@ -398,9 +537,9 @@ impl Runtime {
             });
         }
         let session = match self.get(via, "dial", "", false).await {
-            Err(e) if e.to_string() == "login required" => bail!(
+            Err(e) if Failure::classify(&e)==Failure::LoginRequired => return Err(e).with_context(||format!(
                 "VPN {via}: VPN authentication expired or missing; run tunless login or tunless setup"
-            ),
+            )),
             v => v?,
         };
         let stream = session.dial(h, port).await?;
@@ -412,8 +551,9 @@ impl Runtime {
     }
     pub async fn route(self: &Arc<Self>, route: &Route) -> Result<Connection> {
         let mut error = None;
-        for h in std::iter::once(&route.host).chain(&route.alternates) {
-            match self.connect(&route.via, h, route.port).await {
+        let alternatives = route.alternates.iter().map(|addr| addr.ip().to_string());
+        for h in std::iter::once(route.host.clone()).chain(alternatives) {
+            match self.connect(&route.via, &h, route.port).await {
                 Ok(c) => return Ok(c),
                 Err(e) => error = Some(e),
             }
@@ -456,5 +596,89 @@ impl Runtime {
                 crate::ping::echo(&net, &ip.to_string(), seq).await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_backoff_and_terminal_failures() {
+        for (n, secs) in [1, 2, 4, 8, 16, 32, 60, 60].into_iter().enumerate() {
+            let s = State::failed(Failure::Network, n as u32, true);
+            assert_eq!(s.state, "reconnecting");
+            assert_eq!((s.retry_at.unwrap() - s.since).num_seconds(), secs);
+        }
+        for kind in [
+            Failure::LoginRequired,
+            Failure::Challenge,
+            Failure::Certificate,
+            Failure::Unknown,
+        ] {
+            assert!(State::failed(kind, 2, true).retry_at.is_none());
+        }
+        assert_eq!(
+            Failure::classify(&anyhow::anyhow!("login network")),
+            Failure::Unknown
+        );
+        assert_eq!(
+            Failure::classify(&anyhow::Error::new(Failure::LoginRequired).context("wrapped")),
+            Failure::LoginRequired
+        );
+    }
+    #[tokio::test]
+    async fn wake_only_wanted_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Config {
+            socket: dir.path().join("test.sock").to_string_lossy().into(),
+            ..Default::default()
+        };
+        let states = [
+            "ready",
+            "reconnecting",
+            "offline",
+            "login_required",
+            "idle",
+            "disconnected",
+            "logged_out",
+            "failed",
+        ];
+        for n in states {
+            c.profiles.insert(
+                n.into(),
+                Profile {
+                    protocol: "anyconnect".into(),
+                    server: "127.0.0.1".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let rt = Arc::new(Runtime::new(c, Default::default()));
+        for n in states {
+            rt.set(n, State::new(n));
+        }
+        rt.network_changed(false).await;
+        let s = rt.status();
+        for n in &states[..3] {
+            assert_eq!(s["profiles"][*n], "offline");
+        }
+        rt.network_changed(true).await;
+        let s = rt.status();
+        for n in &states[..3] {
+            let d = &s["details"][*n];
+            assert_eq!(d["state"], "reconnecting");
+            assert_eq!(d["reason"], "network");
+            assert!(d["retry_at"].is_string());
+        }
+        for n in &states[3..] {
+            assert_eq!(s["profiles"][*n], *n);
+        }
+        rt.reset("ready", "pause").await.unwrap();
+        assert!(
+            rt.initialize("ready", "recover", "", false, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(rt.status()["profiles"]["ready"], "disconnected");
     }
 }

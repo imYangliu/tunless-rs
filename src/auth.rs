@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::failure::Failure;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc, time::Duration};
@@ -275,41 +276,89 @@ fn envelope(kind: &str, body: &str) -> String {
         r#"<?xml version="1.0"?><config-auth client="vpn" type="{kind}" aggregate-auth-version="2"><version who="vpn">1.0</version><device-id>linux-64</device-id>{body}</config-auth>"#
     )
 }
-async fn post(c: &reqwest::Client, u: &Url, body: String) -> Result<String> {
-    let r = c
-        .post(u.clone())
-        .header("User-Agent", "AnyConnect-compatible Tunless")
-        .header("Content-Type", "application/xml")
-        .header("X-Transcend-Version", "1")
-        .header("X-Aggregate-Auth", "1")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("failed to contact HTTPS gateway"))?;
-    ensure!(r.status().is_success(), "authentication rejected");
-    let mut out = String::new();
-    for cookie in r.cookies() {
-        if cookie.name() == "webvpn" {
-            out = format!(
-                "<config-auth><session-token>{}</session-token></config-auth>",
-                xml(cookie.value())
-            );
+fn redirect(from: &Url, location: &str) -> Result<Url> {
+    let next = from
+        .join(location)
+        .map_err(|_| anyhow::anyhow!("invalid gateway redirect"))?;
+    ensure!(
+        next.scheme() == "https"
+            && next.host().is_some()
+            && next.username().is_empty()
+            && next.password().is_none()
+            && next.fragment().is_none(),
+        "unsafe gateway redirect"
+    );
+    Ok(next)
+}
+async fn post(
+    c: &mut reqwest::Client,
+    u: &mut Url,
+    body: String,
+    public: bool,
+    insecure: bool,
+) -> Result<String> {
+    for hop in 0..=5 {
+        let mut r = c
+            .post(u.clone())
+            .header("User-Agent", "AnyConnect-compatible Tunless")
+            .header("Content-Type", "application/xml")
+            .header("X-Transcend-Version", "1")
+            .header("X-Aggregate-Auth", "1")
+            .body(body.clone())
+            .send()
+            .await
+            .map_err(Failure::http)?;
+        if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            ensure!(hop < 5, "too many gateway redirects");
+            let next = redirect(
+                u,
+                r.headers()
+                    .get("location")
+                    .context("missing redirect location")?
+                    .to_str()?,
+            )?;
+            if next.origin() != u.origin() {
+                ensure!(
+                    public && !insecure,
+                    "refusing cross-origin authentication redirect"
+                );
+                // An init request carries no credentials. Discard the whole
+                // cookie jar, including parent-domain cookies, before replay.
+                *c = http(false)?;
+            }
+            *u = next;
+            continue;
         }
+        ensure!(!r.status().is_server_error(), Failure::Network);
+        ensure!(r.status().is_success(), Failure::LoginRequired);
+        if let Some(token) = r
+            .cookies()
+            .find(|v| v.name() == "webvpn" && !v.value().is_empty())
+        {
+            return Ok(format!(
+                "<config-auth><session-token>{}</session-token></config-auth>",
+                xml(token.value())
+            ));
+        }
+        let mut bytes = vec![];
+        while let Some(chunk) = r.chunk().await.map_err(Failure::http)? {
+            ensure!(
+                bytes.len() + chunk.len() <= 2097152,
+                "oversized gateway response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(String::from_utf8(bytes)?);
     }
-    if !out.is_empty() {
-        return Ok(out);
-    }
-    let text = r.text().await?;
-    ensure!(text.len() < 2097152, "oversized response");
-    Ok(text)
+    bail!("too many gateway redirects")
 }
 pub async fn discover(server: &str, proto: &str) -> Result<Value> {
     ensure!(
         matches!(proto, "" | "atrust" | "anyconnect"),
         "unknown VPN protocol"
     );
-    let u = gateway(server)?;
-    let c = http(false)?;
+    let mut u = gateway(server)?;
+    let mut c = http(false)?;
     if proto != "anyconnect" {
         let v = c
             .get(u.join("/public/manifest")?)
@@ -334,7 +383,7 @@ pub async fn discover(server: &str, proto: &str) -> Result<Value> {
         }
         ensure!(proto.is_empty(), "aTrust authentication discovery failed");
     }
-    let text = post(&c, &u, envelope("init", "")).await?;
+    let text = post(&mut c, &mut u, envelope("init", ""), true, false).await?;
     let doc = roxmltree::Document::parse(&text).context("expected AnyConnect XML")?;
     ensure!(
         doc.root_element().has_tag_name("config-auth"),
@@ -349,72 +398,219 @@ pub async fn discover(server: &str, proto: &str) -> Result<Value> {
         json!({"server":u.as_str(),"protocol":"anyconnect","detected":true,"methods":[{"type":"password","name":"AnyConnect credentials","supported":true}],"groups":groups}),
     )
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Cookie {
+    pub cookie: String,
+    pub origin: String,
+}
+fn selected<'a>(
+    node: roxmltree::Node<'a, 'a>,
+    preferred: &str,
+    interactive: bool,
+) -> Result<&'a str> {
+    let choices: Vec<_> = node
+        .children()
+        .filter(|v| v.has_tag_name("option"))
+        .collect();
+    let value = |n: roxmltree::Node<'a, 'a>| {
+        n.attribute("value")
+            .or_else(|| n.text())
+            .unwrap_or_default()
+    };
+    if !preferred.is_empty() {
+        return choices
+            .iter()
+            .find(|n| value(**n) == preferred || n.text() == Some(preferred))
+            .map(|n| value(*n))
+            .context("unknown authentication group");
+    }
+    if choices.len() == 1 {
+        return Ok(value(choices[0]));
+    }
+    if let Some(choice) = choices
+        .iter()
+        .find(|n| matches!(n.attribute("selected"), Some("true" | "selected" | "1")))
+    {
+        return Ok(value(*choice));
+    }
+    ensure!(interactive && !choices.is_empty(), Failure::Challenge);
+    for (i, choice) in choices.iter().enumerate() {
+        eprintln!(
+            "{}  {}",
+            i + 1,
+            choice
+                .text()
+                .unwrap_or_else(|| value(*choice))
+                .replace(char::is_control, " ")
+        );
+    }
+    let index = crate::setup::input("Select authentication option")?.parse::<usize>()?;
+    Ok(value(
+        *choices
+            .get(index.wrapping_sub(1))
+            .context("invalid authentication option")?,
+    ))
+}
 pub async fn any_cookie(
     p: &Profile,
     s: Option<&Store>,
     password: &str,
     fresh: bool,
-) -> Result<String> {
+    interactive: bool,
+) -> Result<Cookie> {
+    let mut u = gateway(&p.server)?;
+    let origin = u.origin().ascii_serialization();
     let cookie = std::env::var(&p.cookie_env).unwrap_or_default();
     if !cookie.is_empty() {
-        return Ok(cookie);
+        return Ok(Cookie { cookie, origin });
     }
-    if !fresh && let Some(v) = s.and_then(|s| s.data["cookie"].as_str()) {
-        return Ok(v.to_string());
+    if !fresh
+        && let Some(data) = s.map(|s| &s.data)
+        && let Some(v) = data["cookie"].as_str()
+    {
+        let saved = data["origin"].as_str().unwrap_or(&origin);
+        ensure!(
+            gateway(saved)?.origin().ascii_serialization() == saved,
+            "invalid saved gateway origin"
+        );
+        return Ok(Cookie {
+            cookie: v.into(),
+            origin: saved.into(),
+        });
     }
-    ensure!(
-        p.cookie_env.is_empty(),
-        "cookie environment variable is empty"
-    );
+    ensure!(p.cookie_env.is_empty(), Failure::LoginRequired);
     let pass = if password.is_empty() {
         std::env::var(&p.password_env).unwrap_or_default()
     } else {
         password.into()
     };
-    ensure!(!pass.is_empty(), "login required");
-    let c = http(p.insecure)?;
-    let u = gateway(&p.server)?;
-    let group = if p.auth_group.is_empty() {
-        String::new()
-    } else {
-        format!("<group-select>{}</group-select>", xml(&p.auth_group))
+    ensure!(!pass.is_empty(), Failure::LoginRequired);
+    let mut c = http(p.insecure)?;
+    let mut group = p.auth_group.clone();
+    let selection = |g: &str| {
+        if g.is_empty() {
+            String::new()
+        } else {
+            format!("<group-select>{}</group-select>", xml(g))
+        }
     };
     let mut body = envelope(
         "init",
-        &format!("<group-access>{}</group-access>{group}", xml(u.as_str())),
+        &format!(
+            "<group-access>{}</group-access>{}",
+            xml(u.as_str()),
+            selection(&group)
+        ),
     );
-    for i in 0..2 {
-        let text = post(&c, &u, body).await?;
+    let mut opaque = String::new();
+    let mut sent_password = false;
+    for round in 0..8 {
+        let text = post(&mut c, &mut u, body, round == 0, p.insecure).await?;
         let doc = roxmltree::Document::parse(&text)
-            .map_err(|_| anyhow::anyhow!("unsupported authentication response"))?;
+            .map_err(|_| anyhow::anyhow!("invalid authentication response"))?;
+        ensure!(
+            doc.root_element().has_tag_name("config-auth"),
+            "unexpected authentication response"
+        );
         if let Some(token) = doc
             .descendants()
             .find(|n| n.has_tag_name("session-token"))
             .and_then(|n| n.text())
         {
-            return Ok(token.into());
+            return Ok(Cookie {
+                cookie: token.trim().into(),
+                origin: u.origin().ascii_serialization(),
+            });
         }
         ensure!(
-            i == 0 && doc.descendants().any(|n| n.has_tag_name("form")),
-            "login required or additional challenge"
+            !doc.descendants()
+                .any(|n| n.has_tag_name("error") && n.text().is_some()),
+            Failure::LoginRequired
         );
-        let opaque = doc
+        let form = doc
             .descendants()
-            .find(|n| n.has_tag_name("opaque"))
-            .map(|n| &text[n.range()])
-            .unwrap_or("");
-        body = envelope(
-            "auth-reply",
-            &format!(
-                "{opaque}<auth><username>{}</username><password>{}</password></auth>{group}",
+            .find(|n| n.has_tag_name("form"))
+            .ok_or(Failure::LoginRequired)?;
+        if let Some(action) = form.attribute("action").filter(|s| !s.is_empty()) {
+            let next = redirect(&u, action)?;
+            ensure!(
+                next.origin() == u.origin(),
+                "cross-origin form action refused"
+            );
+            u = next;
+        }
+        if let Some(node) = doc.descendants().find(|n| n.has_tag_name("opaque")) {
+            opaque = text[node.range()].into();
+        }
+        let mut auth = String::new();
+        let mut fields = 0;
+        for node in form
+            .descendants()
+            .filter(|n| n.has_tag_name("input") || n.has_tag_name("select"))
+        {
+            let Some(name) = node.attribute("name") else {
+                continue;
+            };
+            let ty = node.attribute("type").unwrap_or("text");
+            if matches!(ty, "submit" | "reset" | "button")
+                || matches!(name, "verify_pin" | "verify_password")
+            {
+                continue;
+            }
+            ensure!(
+                name.len() <= 128
+                    && name.starts_with(|v: char| v.is_ascii_alphabetic() || v == '_')
+                    && name
+                        .bytes()
+                        .all(|v| v.is_ascii_alphanumeric() || b"_-.".contains(&v)),
+                "invalid authentication field"
+            );
+            fields += 1;
+            ensure!(fields <= 64, "too many authentication fields");
+            if name == "group_list" {
+                group = selected(node, &group, interactive)?.to_owned();
+                continue;
+            }
+            let value = if node.has_tag_name("select") {
+                selected(node, "", interactive)?.to_owned()
+            } else if ty == "hidden" {
+                node.attribute("value").unwrap_or_default().to_owned()
+            } else if name == "username" {
+                p.username.clone()
+            } else if name == "password"
+                && !sent_password
+                && !matches!(node.attribute("second-auth"), Some("1" | "true"))
+            {
+                sent_password = true;
+                pass.clone()
+            } else {
+                ensure!(interactive, Failure::Challenge);
+                let answer = crate::setup::hidden_input(&format!("VPN {name}")).await?;
+                ensure!(!answer.is_empty(), Failure::Challenge);
+                answer
+            };
+            let key = match name {
+                "answer" | "whichpin" | "new_password" => "password",
+                _ => name,
+            };
+            auth.push_str(&format!("<{key}>{}</{key}>", xml(&value)));
+        }
+        if fields == 0 {
+            ensure!(!sent_password, Failure::LoginRequired);
+            sent_password = true;
+            auth = format!(
+                "<username>{}</username><password>{}</password>",
                 xml(&p.username),
                 xml(&pass)
-            ),
+            );
+        }
+        body = envelope(
+            "auth-reply",
+            &format!("{opaque}<auth>{auth}</auth>{}", selection(&group)),
         );
     }
-    bail!("login required")
+    bail!(Failure::Challenge)
 }
-
 // Setup only. Inspect public certificates before sending tunnel authentication.
 // Require explicit fingerprint confirmation for an otherwise untrusted leaf.
 pub async fn confirm_nodes(

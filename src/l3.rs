@@ -34,7 +34,7 @@ pub async fn handshake(io: &mut Tls, sid: &str) -> Result<Ipv4Addr> {
     let data = block(io).await?;
     ensure!(
         data.is_empty() || serde_json::from_slice::<Value>(&data)?["code"] == 0,
-        "L3 login required"
+        crate::failure::Failure::LoginRequired
     );
     ensure!(
         io.read_u32().await? == 0x05000001,

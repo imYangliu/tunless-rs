@@ -10,6 +10,7 @@ import struct
 import subprocess as sp
 import threading
 import time
+import zlib
 from smoke import LO, isolated
 
 IP = socket.inet_aton("10.0.0.1")
@@ -95,7 +96,29 @@ class Gateway(BaseHTTPRequestHandler):
 
     def do_POST(self):
         buf = self.rfile.read(int(self.headers['Content-Length']))
-        if self.path == '/':
+        if self.path in ('/redirect', '/loop', '/downgrade'):
+            self.send_response(307)
+            self.send_header('Set-Cookie', 'portal=never-forward; Secure; Path=/')
+            self.send_header('Location', {'/redirect': self.server.destination+'/form',
+                                           '/loop': '/loop', '/downgrade': 'http://127.0.0.1/'}[self.path])
+            self.end_headers()
+        elif self.path == '/form':
+            assert 'portal' not in self.headers.get('Cookie', '')
+            self.reply(b'<config-auth><opaque><id>abc</id></opaque><auth><form action="/primary">'
+                       b'<select name="group_list"><option value="alpha"/><option value="beta"/></select>'
+                       b'<input name="username"/><input name="password" type="password"/>'
+                       b'<input type="hidden" name="flow" value="one"/></form></auth></config-auth>')
+        elif self.path == '/primary':
+            assert b'<group-select>alpha</group-select>' in buf
+            assert b'<opaque><id>abc</id></opaque>' in buf and b'<flow>one</flow>' in buf
+            assert b'<password>test&amp;only</password>' in buf
+            self.reply(b'<config-auth><auth><form action="/otp">'
+                       b'<input name="secondary_password" type="password"/></form></auth></config-auth>')
+        elif self.path == '/otp':
+            assert b'<opaque><id>abc</id></opaque>' in buf
+            assert b'<secondary_password>123456</secondary_password>' in buf and b'test&amp;' not in buf
+            self.reply(b'<config-auth><session-token>fixture</session-token></config-auth>')
+        elif self.path == '/':
             if b'auth-reply' in buf:
                 assert b'<password>test&amp;only</password>' in buf
                 self.reply(b'<config-auth><session-token>fixture</session-token></config-auth>')
@@ -113,10 +136,14 @@ class Gateway(BaseHTTPRequestHandler):
         elif 'clientResource' in self.path:
             node = dict(id='g', addressInfo=[dict(address=f"{LO}:{self.server.node}", type="wan")])
             groups = dict(majorNodeGroup=dict(id='g'), nodeGroupList=[node])
-            app = dict(id='a', nodeGroupID='g', accessModel='L3VPN', addressList=[
+            app = dict(id='a', addrPretend=False, nodeGroupID='g', accessModel='L3VPN', addressList=[
                 dict(protocol="tcp", host="host.test", port="22-80", ip=["10.0.0.1"]),
-                dict(protocol="all", host="10.0.0.1", port="1-65535")])
-            self.reply(dict(appList=dict(data=dict(config=dict(nodeGroupConf=groups), appInfo=[dict(apps=[app])]))))
+                dict(protocol="udp", host="10.0.0.1", port="1-65535"),
+                dict(protocol="icmp", host="10.0.0.1", port="1-65535")])
+            broad = dict(id='broad', nodeGroupID='g', accessModel='L3VPN', addrPretend=True,
+                         addressList=[dict(protocol="tcp", host="*.test", port="22")])
+            self.reply(dict(appList=dict(data=dict(config=dict(nodeGroupConf=groups),
+                                                    appInfo=[dict(apps=[broad, app])]))))
         else:
             self.send_error(404)
 
@@ -125,6 +152,23 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_response(200)
         for k, v in [('Address', '10.0.0.2'), ('DNS', '10.0.0.1'), ('MTU', '1400')]:
             self.send_header('X-CSTP-' + k, v)
+        mode = getattr(self.server, "mode", "")
+        if mode == 'deflate':
+            assert "deflate" in self.headers["X-CSTP-Accept-Encoding"]
+            self.send_header("X-CSTP-Content-Encoding", "deflate")
+            enc, dec = zlib.compressobj(wbits=-12), zlib.decompressobj(wbits=-12)
+            up = down = 1
+        if mode in ('blocked', 'dtls'):
+            secret = bytes.fromhex(self.headers['X-DTLS-Master-Secret'])
+            assert len(secret) == 48 and "ECDHE-RSA-AES128-GCM-SHA256" in self.headers["X-DTLS12-CipherSuite"]
+            self.send_header('X-DTLS-Session-ID', '42'*32)
+            self.send_header('X-DTLS12-CipherSuite', 'ECDHE-RSA-AES128-GCM-SHA256')
+            self.send_header('X-DTLS-Port', str(self.server.udp_port))
+            self.send_header('X-DTLS-MTU', '1350')
+            self.send_header('X-DTLS-DPD', '1')
+            if mode == 'dtls':
+                self.server.peer.stdin.write(secret)
+                self.server.peer.stdin.flush()
         self.end_headers()
         self.server.connected += 1
         self.server.active = self.connection
@@ -140,6 +184,16 @@ class Gateway(BaseHTTPRequestHandler):
             data = self.rfile.read(int.from_bytes(h[4:6], 'big'))
             if h[6] == 4:
                 self.server.dpd.set()
+            if mode and h[6] in (0, 8):
+                self.server.frames.append(h[6])
+            if h[6] == 8:
+                packet = dec.decompress(data[:-4], 1401)
+                up = zlib.adler32(packet, up)
+                assert data[-4:] == struct.pack('!I', up)
+                reflected = reflect(packet)
+                down = zlib.adler32(reflected, down)
+                payload = enc.compress(reflected) + enc.flush(zlib.Z_SYNC_FLUSH) + struct.pack('!I', down)
+                self.wfile.write(b'STF\x01' + size(len(payload)) + b'\x08\x00' + payload)
             if h[6] == 0:
                 data = reflect(data)
                 self.wfile.write(b'STF\x01' + size(len(data)) + bytes(2) + data)
@@ -155,13 +209,20 @@ class Node(socketserver.StreamRequestHandler):
         head = read(5)
         login = json.loads(field())
         assert login['sid'] == 'fixture'
-        dest = read(10)
+        dest = read(4)
         if head == bytes.fromhex('0501815303'):
-            assert dest[4:8] == IP and login['appId'] == 'a'
+            if login['appId'] == 'broad':
+                assert 'destIP' not in login and login['destAddr'] == 'other.test:22'
+                assert dest[3] == 3 and read(read(1)[0]) == b'other.test'
+            else:
+                assert dest[3] == 1 and read(4) == IP and login['appId'] == 'a'
+                assert login['destIP'] == '10.0.0.1'
+            read(2)
             write(bytes.fromhex('05815300') + block(b'{"code":0}') + bytes.fromhex('05000001') + bytes(6))
             while chunk := self.rfile.read1(65536):
                 write(chunk)
             return
+        read(6)
         assert head == bytes.fromhex('0501d05300')
         write(bytes.fromhex('05d05300000005000001') + VIP + bytes(2))
         while h := read(2):
@@ -275,6 +336,129 @@ def prompt(lab):
             os.close(slave)
 
 
+def transport_checks(lab, web, url):
+    import shlex
+    peer = lab.root / "dtls-peer"
+    cmd = ['cc', '-Wall', '-Wextra', '-Werror', str(Path(__file__).with_name('dtls_peer.c')), '-o', str(peer)]
+    cmd += shlex.split(sp.check_output(['pkg-config', '--cflags', '--libs', 'openssl'], text=True))
+    sp.run(cmd, check=True)
+    lab.write(f"""profiles:
+  tunnel:
+    protocol: anyconnect
+    server: {url}
+    cookie_env: COOKIE_FIXTURE
+""")
+    lab.env["COOKIE_FIXTURE"] = "fixture"
+    lab.run("start")
+    for mode in ("deflate", "blocked", "dtls"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind((LO, 0))
+            udp.settimeout(3)
+            web.mode = mode
+            web.udp_port = udp.getsockname()[1]
+            web.frames = []
+            if mode == 'dtls':
+                udp.setblocking(True)
+                with sp.Popen([peer, str(udp.fileno())], pass_fds=(udp.fileno(),),
+                              stdin=sp.PIPE, stdout=sp.PIPE, env=lab.env) as proc:
+                    try:
+                        web.peer = proc
+                        lab.run("connect", "tunnel")
+                        import select
+                        ping = sp.Popen(lab.cmd("ping", "--count", 1, "10.0.0.1"),
+                                        stdout=sp.PIPE, env=lab.env)
+                        try:
+                            assert select.select([proc.stdout], [], [], 3)[0], web.frames
+                            header = proc.stdout.read(2)
+                            assert len(header) == 2, (web.frames, proc.poll())
+                            packet = proc.stdout.read(int.from_bytes(header, 'big'))
+                            proc.stdin.write(block(reflect(packet)))
+                            proc.stdin.flush()
+                            assert ping.wait(4) == 0
+                            assert proc.wait(4) == 0
+                            assert not web.frames, web.frames
+                            # Keep UDP bound but stop answering DPD. No new CSTP login.
+                            connections = web.connected
+                            time.sleep(3.4)
+                            lab.run("ping", "--count", 1, "10.0.0.1")
+                            assert web.frames == [0] and web.connected == connections
+                        finally:
+                            if ping.poll() is None:
+                                ping.kill()
+                                ping.wait()
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+            else:
+                lab.run("connect", "tunnel")
+                if mode == "blocked":
+                    assert udp.recv(2048)[0] == 22  # ClientHello, no reply
+                lab.run("ping", "--count", 2, "--interval", "50ms", "host.test")
+                assert len(web.frames) >= 3
+                assert set(web.frames) == {8 if mode == "deflate" else 0}, web.frames
+            lab.run("disconnect", "tunnel")
+    web.mode = ""
+    lab.run('stop')
+    del lab.env["COOKIE_FIXTURE"]
+
+
+def form_checks(lab, web, url):
+    import os
+    import pty
+    import select
+    with ThreadingHTTPServer((LO, 0), Gateway) as portal:
+        portal.socket = web.socket.context.wrap_socket(portal.socket, server_side=True)
+        portal.destination = url
+        threading.Thread(target=portal.serve_forever, daemon=True).start()
+        try:
+            source = f"https://{LO}:{portal.server_port}"
+            lab.write(f"""profiles:
+  forms:
+    protocol: anyconnect
+    server: {source}/redirect
+    auth_group: alpha
+    username: tester
+    password_env: FIXTURE_ONLY
+    auth_state_file: auto
+""")
+            info = lab.info("auth-info", "--server", source+"/redirect", "--protocol", "anyconnect")
+            assert info["server"] == url+"/form" and info["groups"] == ["alpha", "beta"]
+            for path in ("/loop", "/downgrade"):
+                lab.run("auth-info", "--server", source+path, "--protocol", "anyconnect", ok=False)
+            proc = sp.run(lab.cmd("login", "--non-interactive"), input=b"", env=lab.env,
+                          capture_output=True, timeout=5)
+            assert proc.returncode and b"challenge" in proc.stderr, proc.stderr
+            lab.run('start')
+            report = json.loads(lab.run('doctor', '--via', 'forms', LO, 22, '--json', ok=False))
+            assert report['checks'][-1]['code'] == 'challenge', report
+            assert lab.status()['profiles']['forms'] == 'login_required'
+            master, slave = pty.openpty()
+            with sp.Popen(lab.cmd("login", "--fresh"), env=lab.env, stdin=slave, stdout=slave,
+                          stderr=slave, start_new_session=True) as proc:
+                try:
+                    output = b""
+                    while b"VPN secondary_password:" not in output:
+                        assert select.select([master], [], [], 5)[0], output
+                        output += os.read(master, 4096)
+                    os.write(master, b"123456\r")
+                    assert proc.wait(5) == 0
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    os.close(master)
+                    os.close(slave)
+            assert lab.status()["profiles"]["forms"] == "ready"
+            lab.run("stop")
+            before = web.connected
+            lab.run("login", "--non-interactive")
+            assert web.connected == before+1
+        finally:
+            portal.shutdown()
+    lab.run("logout")
+
+
+
 def main():
     with isolated() as lab, gateways(lab.root) as web:
         lab.env['FIXTURE_ONLY'] = 'test&only'
@@ -303,6 +487,12 @@ listeners:
 """)
         url = f'https://{LO}:{web.server_port}'
         lab.run('auth-info', '--server', url, ok=False)
+        lab.run('start')
+        untrusted = json.loads(lab.run('doctor', '--via', 'ac', LO, 22, '--json', ok=False))
+        assert untrusted['checks'][-1]['code'] == 'certificate', untrusted
+        failure = lab.status()['details']['ac']
+        assert failure['state'] == 'failed' and 'retry_at' not in failure
+        lab.run('stop')
         lab.env['SSL_CERT_FILE'] = str(lab.root / 'ca.pem')
         assert lab.info('auth-info', '--server', url)['protocol'] == 'atrust'
         assert lab.info('auth-info', '--server', url, '--protocol', 'anyconnect')['detected']
@@ -320,8 +510,13 @@ listeners:
             proxy(lab, name)
         assert web.dpd.wait(2)
         lab.run('tcping', '--via', 'sdp', '--count', 1, 'host.test', 22)
+        lab.run('tcping', '--via', 'sdp', '--count', 1, 'Other.TEST.', 22)
         lab.run('tcping', '--via', 'sdp', '--count', 1, 'host.test', 9999, ok=False)
         assert lab.info('doctor', '--via', 'sdp', 'host.test', 22)['ok']
+        missing = json.loads(lab.run('doctor', '--json', '--via', 'sdp',
+                                     'unpublished.invalid', 22, ok=False))
+        assert missing['checks'][-2]['stage'] == 'vpn' and missing['checks'][-2]['state'] == 'ok'
+        assert missing['checks'][-1]['code'] == 'dns', missing
         # A direct VPN listener must not start an SSH client.
         import select
         with sp.Popen(lab.cmd('forward', '--via', 'sdp', 0, 'host.test:22'),
@@ -361,6 +556,9 @@ listeners:
                 '--non-interactive', '--username', 'tester', '--password-env', 'FIXTURE_ONLY')
         assert lab.status()['profiles']['added'] == 'ready'
         lab.run('stop')
+        form_checks(lab, web, url)
+        transport_checks(lab, web, url)
+    print('HTTPS redirects, XML challenge, deflate, DTLS data/DPD and blocked UDP fallback passed')
     print('TLS, password login and restore, CSTP/DNS/DPD, recovery, aTrust TCP/L3, ICMP, mixed proxies and logout passed')
 
 

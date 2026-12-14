@@ -195,3 +195,24 @@ pub fn protect(input: &[u8], encode: bool) -> Result<Vec<u8>> {
         Ok(v)
     }
 }
+
+pub async fn agent() -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let path =
+        std::env::var("SSH_AUTH_SOCK").unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".into());
+    ensure!(
+        path.to_ascii_lowercase().starts_with(r"\\.\pipe\"),
+        "SSH_AUTH_SOCK must be a local named pipe"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match ClientOptions::new().open(&path) {
+                Ok(s) => return Ok(s),
+                Err(e) if e.raw_os_error() == Some(231) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    })
+    .await?
+}

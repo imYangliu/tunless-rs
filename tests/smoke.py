@@ -52,6 +52,12 @@ def isolated():
 
 def main():
     with isolated() as lab:
+        invalid = json.loads(lab.run('doctor', '--json', ok=False))
+        assert invalid['checks'][0]['code'] == 'invalid_config'
+        assert b'--watch' in lab.run('status', '--help')
+        assert b'--via' not in lab.run('status', '--help')
+        lab.run('status', '--via', 'lab', ok=False)
+        lab.run('tray', '--self-test')
         flags = '--protocol anyconnect --no-start --skip-login --non-interactive --listen 0'.split()
         lab.run('setup', 'vpn.example.invalid', '--name', 'campus', *flags)
         lab.run('add', 'lab.example.invalid', '--name', 'lab', *flags)
@@ -65,6 +71,33 @@ def main():
         lab.run('start')
         lab.run('start')
         assert lab.info('doctor')['ok']
+        table = sp.check_output([BIN, 'status', '--config', lab.config, '--text'], env=lab.env)
+        for label in (b'uptime', b'running', b'PROFILE', b'IN STATE', b'MIXED PROXIES', b'0 B'):
+            assert label in table
+        assert b'"' not in table and b'{' not in table
+        assert b'B/s)' in lab.run('status', '--watch', '--count', 2, '--interval', '250ms')
+        for args, stage, code in [(('--ssh', 'unknown'), 'ssh', 'unknown_ssh'),
+                                  (('--forward', 'none'), 'forward', 'unknown_forward'),
+                                  (('--policy', 'missing', LO, 1), 'route', 'route'),
+                                  (('--via', 'campus', LO, 1), 'vpn', 'login_required')]:
+            report = json.loads(lab.run('doctor', '--json', *args, ok=False))
+            failure = report['checks'][-1]
+            assert not report['ok'] and failure['state'] == 'failed'
+            assert (failure['stage'], failure['code']) == (stage, code), report
+            assert failure['advice']
+        assert b'Sign in with tunless login' in lab.run('status', '--text')
+        assert b'[failed] vpn:' in lab.run('doctor', '--via', 'campus', LO, 1, ok=False)
+        with socket.socket() as probe:
+            probe.bind((LO, 0))
+            port = probe.getsockname()[1]
+            report = json.loads(lab.run('doctor', '--json', '--via', 'direct', LO, port, ok=False))
+            assert report['checks'][-1]['stage'] == 'target_tcp'
+            probe.listen()
+            report = lab.info('doctor', '--policy', 'local', LO, port)
+            assert report['source'] == 'running_daemon' and report['ok']
+            assert [v['stage'] for v in report['checks']] == ['config','daemon','route','dns','vpn','target_tcp']
+            assert report['route']['match'] == '127.0.0.0/8'
+            assert b'Route: via=direct' in lab.run('doctor', '--via', 'direct', LO, port)
         assert not lab.status()['config_stale']
         assert lab.status()['implementation'] == 'rust'
         lab.run('disconnect', 'campus')
@@ -89,6 +122,7 @@ def main():
             t.join(2)
         lab.run('config', 'set', 'campus.listen', 10999)
         assert lab.status()['config_stale']
+        assert b'Warning [config_stale]' in lab.run('status', '--text')
         assert lab.info('profile', 'show', 'campus')['config_stale']
         lab.run('config', 'set', 'campus.listen', 0)
         lab.run('restart')

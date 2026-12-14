@@ -234,6 +234,9 @@ impl Profile {
 }
 impl Config {
     pub fn yaml(&self) -> Result<String> {
+        Ok(serde_yaml::to_string(&self.compact()?)?)
+    }
+    pub(crate) fn compact(&self) -> Result<serde_json::Value> {
         fn clean(v: &mut serde_json::Value) {
             match v {
                 serde_json::Value::Object(map) => {
@@ -248,7 +251,7 @@ impl Config {
         }
         let mut v = serde_json::to_value(self)?;
         clean(&mut v);
-        Ok(serde_yaml::to_string(&v)?)
+        Ok(v)
     }
 
     pub fn load(path: &Path) -> Result<Self> {

@@ -82,6 +82,9 @@ type Nets = HashMap<bool, (Net, IpAddr)>;
 type Pipes = (Nets, Channels, mpsc::Receiver<Vec<u8>>);
 type Channels = HashMap<bool, mpsc::Sender<Vec<u8>>>;
 impl Tunnel {
+    pub fn clear_dns(&self) {
+        self.cache.lock().unwrap().clear();
+    }
     fn network(ips: Vec<IpAddr>, mtu: usize) -> Result<Pipes> {
         let (tx, packets) = mpsc::channel::<Vec<u8>>(128);
         let mut nets = HashMap::new();
@@ -148,37 +151,48 @@ impl Tunnel {
         p: &Profile,
         password: &str,
         fresh: bool,
-        supplied: &str,
+        supplied: Option<&auth::Cookie>,
     ) -> Result<Self> {
         let store = Store::open(name, p)?;
-        let u = gateway(&p.server)?;
-        let cookie = if supplied.is_empty() {
-            auth::any_cookie(p, store.as_ref(), password, fresh).await?
-        } else {
-            supplied.to_owned()
+        let credentials = match supplied {
+            Some(v) => v.clone(),
+            None => auth::any_cookie(p, store.as_ref(), password, fresh, false).await?,
         };
-        let cookie = cookie.strip_prefix("webvpn=").unwrap_or(&cookie);
+        let u = gateway(&credentials.origin)?;
+        let cookie = &credentials.cookie;
+        let cookie = cookie.strip_prefix("webvpn=").unwrap_or(cookie);
         ensure!(
             !cookie.is_empty() && cookie.bytes().all(|b| b.is_ascii_graphic() && b != b';'),
             "invalid session cookie"
         );
         let tls = auth::tls(p, u.host_str().unwrap(), u.port_or_known_default().unwrap()).await?;
+        let peer = tls.get_ref().0.peer_addr()?;
+        let mut secret = [0u8; 48];
+        rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut secret)?;
+        let offer = crate::dtls::offer(&secret);
         let (read, mut write) = tokio::io::split(tls);
         let mut read = BufReader::with_capacity(65536, read);
         let authority = &u[url::Position::BeforeHost..url::Position::AfterPort];
         let req = format!(
-            "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: AnyConnect-compatible Tunless\r\nCookie: webvpn={cookie}\r\nX-CSTP-Version: 1\r\nX-CSTP-Hostname: tunless\r\nX-CSTP-Base-MTU: 1500\r\nX-CSTP-MTU: 1400\r\nX-CSTP-Address-Type: IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n\r\n"
+            "CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: AnyConnect-compatible Tunless\r\nCookie: webvpn={cookie}\r\nX-CSTP-Version: 1\r\nX-CSTP-Hostname: tunless\r\nX-CSTP-Accept-Encoding: deflate\r\n{offer}X-CSTP-Base-MTU: 1500\r\nX-CSTP-MTU: 1400\r\nX-CSTP-Address-Type: IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n\r\n"
         );
         write.write_all(req.as_bytes()).await?;
         let mut ips = Vec::new();
         let mut dns = Vec::new();
         let mut mtu = 1400usize;
         let mut keep = 30u64;
+        let mut dpd = 0u64;
+        let mut headers = HashMap::new();
+        let mut deflate = false;
         let mut lines = (&mut read).take(65536).lines();
         let status = lines.next_line().await?.context("gateway closed")?;
         ensure!(
             status.split_whitespace().nth(1) == Some("200"),
-            "login required or CSTP rejected"
+            if matches!(status.split_whitespace().nth(1), Some("401" | "403")) {
+                crate::failure::Failure::LoginRequired
+            } else {
+                crate::failure::Failure::Network
+            }
         );
         loop {
             let line = lines.next_line().await?.context("invalid CSTP response")?;
@@ -194,7 +208,17 @@ impl Tunnel {
                 "x-cstp-dns" | "x-cstp-dns-ip6" => dns.push(v.parse()?),
                 "x-cstp-mtu" => mtu = v.parse()?,
                 "x-cstp-keepalive" => keep = v.parse::<u64>()?.clamp(3, 300),
-                "x-cstp-content-encoding" => bail!("unexpected CSTP compression"),
+                "x-cstp-dpd" => dpd = v.parse::<u64>()?.min(3600),
+                "x-cstp-content-encoding" => {
+                    ensure!(
+                        v.eq_ignore_ascii_case("deflate"),
+                        "unsupported CSTP compression"
+                    );
+                    deflate = true;
+                }
+                key if key.starts_with("x-dtls-") || key.starts_with("x-dtls12-") => {
+                    headers.insert(key.splitn(3, '-').nth(2).unwrap().to_owned(), v.to_owned());
+                }
                 _ => (),
             }
         }
@@ -203,14 +227,18 @@ impl Tunnel {
             "invalid tunnel settings"
         );
         if let Some(s) = &store {
-            s.store(serde_json::json!({"cookie":cookie}))?;
+            s.store(serde_json::to_value(&credentials)?)?;
         }
+        let mut udp = crate::dtls::Channel::negotiate(peer, secret, headers, mtu).await;
         let (nets, channels, mut packets) = Self::network(ips, mtu)?;
         let closed = CancellationToken::new();
         let notify = closed.clone();
         let pump = tokio::spawn(async move {
             let _guard = notify.clone().drop_guard();
             let (reply, mut replies) = mpsc::channel::<Vec<u8>>(8);
+            let mut decoder = deflate.then(crate::compression::Decoder::new);
+            let mut encoder = deflate.then(crate::compression::Encoder::new);
+            let last_rx = std::sync::Mutex::new(tokio::time::Instant::now());
             let receive = async {
                 let mut h = [0; 8];
                 loop {
@@ -219,8 +247,16 @@ impl Tunnel {
                     let n = u16::from_be_bytes([h[4], h[5]]) as usize;
                     let mut data = vec![0; n];
                     read.read_exact(&mut data).await?;
+                    *last_rx.lock().unwrap() = tokio::time::Instant::now();
+                    if h[6] == 8 {
+                        data = decoder
+                            .as_mut()
+                            .context("unnegotiated compression")?
+                            .decode(&data, mtu)?;
+                        h[6] = 0;
+                    }
                     match h[6] {
-                        0 if n > 0 && n <= mtu => {
+                        0 if !data.is_empty() && data.len() <= mtu => {
                             if let Some(tx) = channels.get(&(data[0] >> 4 == 6)) {
                                 tx.send(data).await?;
                             }
@@ -233,11 +269,37 @@ impl Tunnel {
             };
             let transmit = async {
                 let mut buf = Vec::with_capacity(mtu + 8);
+                let mut datagram = vec![0; 16385];
+                let mut heartbeat = tokio::time::interval(Duration::from_secs(if dpd == 0 {
+                    keep
+                } else {
+                    keep.min(dpd)
+                }));
+                heartbeat.tick().await;
                 loop {
                     let (kind, pkt) = tokio::select! {
-                    Some(pkt)=packets.recv()=>(0,pkt),
-                    Some(pkt)=replies.recv()=>(4,pkt),
-                    _=tokio::time::sleep(Duration::from_secs(keep))=>(7,vec![]),
+                        Some(pkt)=packets.recv()=>{
+                            if let Some(channel)=udp.as_mut() && pkt.len()<=channel.mtu{
+                                if channel.send(&pkt).is_ok(){continue}
+                                udp=None;
+                            }
+                            if let Some(enc)=&mut encoder && pkt.len()<=65000{(8,enc.encode(&pkt)?)}else{(0,pkt)}
+                        }
+                        result=async{match udp.as_mut(){Some(c)=>c.receive(&mut datagram).await,None=>std::future::pending().await}}=>{
+                            match result{
+                                Ok(len)=>if let Some(tx)=channels.get(&(datagram[1]>>4==6)){
+                                    tx.send(datagram[1..len].to_vec()).await?;
+                                },
+                                Err(_)=>udp=None
+                            }
+                            continue
+                        }
+                        Some(pkt)=replies.recv()=>(4,pkt),
+                        _=heartbeat.tick()=>{
+                            let idle=last_rx.lock().unwrap().elapsed().as_secs();
+                            ensure!(dpd==0 || idle<dpd*3,"CSTP peer unresponsive");
+                            (if dpd!=0&&idle>=dpd{3}else{7},vec![])
+                        }
                     };
                     buf.clear();
                     buf.extend_from_slice(b"STF\x01");
@@ -385,7 +447,7 @@ impl Tunnel {
                 }
             }
         }
-        bail!("no VPN DNS answer")
+        bail!(crate::failure::Failure::Dns)
     }
     pub async fn resolve(&self, h: &str) -> Result<Vec<IpAddr>> {
         if let Ok(ip) = host(h)?.parse() {

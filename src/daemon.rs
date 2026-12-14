@@ -51,7 +51,11 @@ pub async fn request(c: &Config, mut v: Value) -> Result<(Value, BufReader<Strea
     send(&mut s, &v).await?;
     let r = line(&mut s, 2097152).await?;
     if let Some(msg) = r["error"].as_str() {
-        bail!("{}", msg.replace(char::is_control, " "))
+        let message = msg.replace(char::is_control, " ");
+        if let Ok(code) = serde_json::from_value::<crate::failure::Failure>(r["code"].clone()) {
+            return Err(code).context(message);
+        }
+        bail!("{message}")
     }
     Ok((r, s))
 }
@@ -88,6 +92,7 @@ pub async fn serve(c: Config) -> Result<()> {
     }
     let rt = Arc::new(Runtime::new(c, addresses));
     let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(crate::network::watch(rt.clone()));
     for n in rt.c.profiles.keys() {
         tasks.spawn(rt.clone().recover(n.clone()));
     }
@@ -120,7 +125,7 @@ pub async fn serve(c: Config) -> Result<()> {
                 tasks.spawn(async move {
                     let mut s = BufReader::with_capacity(65536,conn);
                     if let Err(e) = handle(rt,&mut s).await {
-                        let _ = send(&mut s,&json!({"error":e.to_string()})).await;
+                        let _ = send(&mut s,&json!({"error":e.to_string(),"code":crate::failure::Failure::classify(&e)})).await;
                     }
                 });
             }
@@ -175,7 +180,8 @@ async fn handle(rt: Arc<Runtime>, s: &mut BufReader<Stream>) -> Result<()> {
                 action,
                 field(&v, "credential"),
                 v["fresh"] == true,
-                field(&v, "cookie"),
+                serde_json::from_value::<Option<crate::auth::Cookie>>(v["cookie"].clone())?
+                    .as_ref(),
             )
             .await?;
         }
@@ -189,7 +195,10 @@ async fn handle(rt: Arc<Runtime>, s: &mut BufReader<Stream>) -> Result<()> {
             let _ = conn.relay(s).await;
             return Ok(());
         }
-        "diagnose" | "ping" | "tcping" => {
+        "diagnose" => {
+            reply["diagnostic"] = crate::diagnostic::probe(&rt, h, port, via, policy, wait).await;
+        }
+        "ping" | "tcping" => {
             let probe = async {
                 let start = Instant::now();
                 host(h)?;
@@ -211,27 +220,7 @@ async fn handle(rt: Arc<Runtime>, s: &mut BufReader<Stream>) -> Result<()> {
                             json!({"tcping_version":1,"tcping":{"address":format!("{h}:{port}"),"duration":now.elapsed().as_nanos() as u64}}),
                         )
                     }
-                    _ => {
-                        let route = routing::resolve(&rt.c, h, port, via, policy).await?;
-                        let mut checks =
-                            vec![json!({"stage":"routing","state":"ok","message":route.reason})];
-                        let mut ready = true;
-                        if route.via != "direct" {
-                            ready = rt.get(&route.via, "dial", "", false).await.is_ok();
-                            let state = rt.status()["profiles"][&route.via].clone();
-                            checks.push(json!({"stage":"vpn","state":if ready{"ok"}else{"failed"},"message":state}));
-                        }
-                        let ok = ready && rt.route(&route).await.is_ok();
-                        if ready {
-                            checks.push(json!({
-                                "stage":"target_tcp","state":if ok{"ok"}else{"failed"},
-                                "message":if ok{"TCP connection succeeded"}else{"TCP connection failed"}
-                            }));
-                        }
-                        Ok(json!({"diagnostic":{
-                            "source":"running_daemon","version":1,"route":route,"ok":ok,"checks":checks
-                        }}))
-                    }
+                    _ => unreachable!(),
                 }
             };
             reply = tokio::select! {r=timeout(wait,probe)=>r.context("probe timeout")??,_=s.read_u8()=>return Ok(())};

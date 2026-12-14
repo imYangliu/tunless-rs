@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-fn label(path: &Path) -> String {
+pub(crate) fn label(path: &Path) -> String {
     format!(
         "dev.tunless.rust.{}",
         hex::encode(&Sha256::digest(path.to_string_lossy().as_bytes())[..10])
@@ -34,7 +34,7 @@ fn exec(cmd: &mut Command) -> Result<()> {
     ensure!(cmd.status()?.success(), "user service command failed");
     Ok(())
 }
-fn definition(path: &Path, exe: &Path) -> Result<String> {
+pub(crate) fn definition(path: &Path, exe: &Path) -> Result<String> {
     let config = path.to_str().context("UTF-8 config path required")?;
     let bin = exe.to_str().context("UTF-8 executable path required")?;
     ensure!(
@@ -135,89 +135,6 @@ pub async fn install(path: &Path, on: bool) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", windows))]
-pub async fn tray(path: &Path) -> Result<()> {
-    use tao::{
-        event::{Event, StartCause},
-        event_loop::{ControlFlow, EventLoop},
-    };
-    use tray_icon::{
-        Icon, TrayIconBuilder,
-        menu::{Menu, MenuEvent, MenuItem},
-    };
-    let c = Config::load(path)?;
-    let path = path.to_owned();
-    let events = EventLoop::new();
-    let mut icon = None;
-    let mut items = Vec::new();
-    let exe = std::env::current_exe()?;
-    let mut commands = vec![
-        ("Start".into(), vec!["start".to_string()]),
-        ("Restart".into(), vec!["restart".into()]),
-        ("Stop".into(), vec!["stop".into()]),
-    ];
-    for name in c.profiles.keys() {
-        for action in ["connect", "disconnect", "reconnect"] {
-            commands.push((
-                format!("{action} {name}"),
-                vec![action.into(), name.clone()],
-            ))
-        }
-    }
-    commands.push(("Quit menu".into(), vec![]));
-    events.run(move |e, _, flow| {
-        *flow = ControlFlow::WaitUntil(
-            std::time::Instant::now() + std::time::Duration::from_millis(250),
-        );
-        if matches!(e, Event::NewEvents(StartCause::Init)) {
-            let menu = Menu::new();
-            for (label, _) in &commands {
-                let item = MenuItem::new(label, true, None);
-                menu.append(&item).unwrap();
-                items.push(item);
-            }
-            let mut pixels = vec![];
-            for y in -9..9 {
-                for x in -9..9 {
-                    pixels.extend([
-                        30,
-                        130,
-                        195,
-                        if (28..=74).contains(&(x * x + y * y)) {
-                            255
-                        } else {
-                            0
-                        },
-                    ]);
-                }
-            }
-            icon = Some(
-                TrayIconBuilder::new()
-                    .with_icon(Icon::from_rgba(pixels, 18, 18).unwrap())
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("Tunless Rust")
-                    .build()
-                    .unwrap(),
-            );
-        }
-        if let Ok(evt) = MenuEvent::receiver().try_recv()
-            && let Some(i) = items.iter().position(|it| it.id() == &evt.id)
-        {
-            let cmd = &commands[i].1;
-            if cmd.is_empty() {
-                icon.take();
-                *flow = ControlFlow::Exit
-            } else {
-                let mut child = Command::new(&exe);
-                child.args(cmd).arg("--config").arg(&path);
-                std::thread::spawn(move || {
-                    let _ = child.status();
-                });
-            }
-        }
-    })
-}
-#[cfg(not(any(target_os = "macos", windows)))]
-pub async fn tray(_: &Path) -> Result<()> {
-    anyhow::bail!("desktop menu supported on macOS and Windows")
+pub async fn tray(path: &Path, self_test: bool) -> Result<()> {
+    crate::tray::run(path, self_test)
 }

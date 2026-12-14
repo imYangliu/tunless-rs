@@ -1,3 +1,4 @@
+use crate::failure::Failure;
 use crate::tunnel::Tunnel;
 use crate::{
     auth::{Store, tls},
@@ -30,6 +31,7 @@ pub struct Client {
     sid: String,
     connection: String,
     pub closed: CancellationToken,
+    failure: Arc<std::sync::OnceLock<Failure>>,
     _refresh: tokio_util::task::AbortOnDropHandle<()>,
 }
 fn text(v: &Value) -> Result<&str> {
@@ -62,19 +64,14 @@ fn matches_port(rule: &str, p: u16) -> bool {
     matches!((a.parse::<u16>(),b.parse::<u16>()),(Ok(a),Ok(b)) if (a..=b).contains(&p))
 }
 async fn response(req: reqwest::RequestBuilder) -> Result<Value> {
-    let r = req
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("aTrust request failed"))?;
-    ensure!(r.status().is_success(), "aTrust login required");
+    let r = req.send().await.map_err(Failure::http)?;
+    ensure!(!r.status().is_server_error(), Failure::Network);
+    ensure!(r.status().is_success(), Failure::LoginRequired);
     let obj = r
         .json::<Value>()
         .await
         .map_err(|_| anyhow::anyhow!("unexpected aTrust response"))?;
-    ensure!(
-        obj["code"] == 0,
-        "aTrust login or additional verification required"
-    );
+    ensure!(obj["code"] == 0, Failure::LoginRequired);
     Ok(obj["data"].clone())
 }
 // Public wire constant and derivation from third_party/zju-connect/client/atrust/auth.
@@ -118,7 +115,7 @@ fn snapshot(jar: &Jar, u: &Url, device: &str, store: Option<&Store>) -> Result<S
             cookies.push(json!({"name":k,"value":v,"host":authority,"scheme":"https"}))
         }
     }
-    ensure!(!sid.is_empty(), "aTrust login required");
+    ensure!(!sid.is_empty(), Failure::LoginRequired);
     if let Some(s) = store {
         s.store(json!({"cookies":cookies,"device_id":device}))?;
     }
@@ -172,7 +169,7 @@ impl Client {
             }
             let step = match p.auth_type.as_str() {
                 "auth/cas" => {
-                    ensure!(!password.is_empty(), "CAS login required");
+                    ensure!(!password.is_empty(), Failure::LoginRequired);
                     let url = Url::parse(password).context("invalid browser callback")?;
                     crate::browser::validate(&u, &url, &p.login_domain, true)?;
                     let r = c
@@ -180,8 +177,8 @@ impl Client {
                         .header("x-csrf-token", csrf(&cfg))
                         .send()
                         .await
-                        .map_err(|_| anyhow::anyhow!("CAS request failed"))?;
-                    ensure!(r.status() == 302, "CAS authentication rejected");
+                        .map_err(Failure::http)?;
+                    ensure!(r.status() == 302, Failure::LoginRequired);
                     let to = u.join(
                         r.headers()
                             .get("location")
@@ -209,7 +206,7 @@ impl Client {
                     } else {
                         password.into()
                     };
-                    ensure!(!pass.is_empty(), "aTrust login required");
+                    ensure!(!pass.is_empty(), Failure::LoginRequired);
                     let n = rsa::BigUint::parse_bytes(text(&cfg["pubKey"])?.as_bytes(), 16)
                         .context("invalid RSA key")?;
                     let e = text(&cfg["pubKeyExp"])?.parse::<u32>()?;
@@ -250,7 +247,7 @@ impl Client {
                 }
                 ensure!(
                     matches!(next.as_str(), "auth/authCheck" | "auth/accessCheck"),
-                    "additional gateway verification required"
+                    Failure::Challenge
                 );
                 let data = response(
                     c.get(request(&format!("/passport/v1/{next}")))
@@ -259,9 +256,9 @@ impl Client {
                 .await?;
                 next = data["nextService"].as_str().unwrap_or_default().to_owned();
             }
-            ensure!(next.is_empty(), "too many authentication steps");
+            ensure!(next.is_empty(), Failure::Challenge);
             cfg = config().await?;
-            ensure!(cfg["isLogin"] == 1, "additional authentication required");
+            ensure!(cfg["isLogin"] == 1, Failure::Challenge);
         }
         let info = response(
             c.get(request("/passport/v1/user/onlineInfo"))
@@ -276,16 +273,23 @@ impl Client {
         let closed = CancellationToken::new();
         let refresh = request(CFG);
         let token = closed.clone();
+        let failure = Arc::new(std::sync::OnceLock::new());
+        let cause = failure.clone();
         let last = sid.clone();
         let id = device.clone();
         let _refresh = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             let _guard = token.clone().drop_guard();
             loop {
                 tokio::select! {_=token.cancelled()=>return,_=tokio::time::sleep(Duration::from_secs(300))=>()}
-                let Ok(info) = response(c.get(&refresh)).await else {
-                    return;
+                let info = match response(c.get(&refresh)).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = cause.set(Failure::classify(&e));
+                        return;
+                    }
                 };
                 if info["isLogin"] != 1 || token.is_cancelled() {
+                    let _ = cause.set(Failure::LoginRequired);
                     return;
                 }
                 // A rotated SID requires new tunnel authorization.
@@ -331,26 +335,9 @@ impl Client {
             sid,
             connection,
             closed,
+            failure,
             _refresh,
         })
-    }
-    fn find(&self, h: &str, p: u16) -> Result<(&Value, &Value)> {
-        for group in list(&self.resource["appInfo"]) {
-            for app in list(&group["apps"]) {
-                if app["accessModel"] != "L3VPN" || app["enableTCPPrefL3"] == true {
-                    continue;
-                }
-                for a in list(&app["addressList"]) {
-                    if (a["protocol"] == "tcp" || a["protocol"] == "all")
-                        && matches_port(text(&a["port"])?, p)
-                        && matches_host(text(&a["host"])?, h)
-                    {
-                        return Ok((app, a));
-                    }
-                }
-            }
-        }
-        bail!("no matching aTrust TCP resource")
     }
     pub fn endpoints(&self, gid: Option<&str>) -> Result<Vec<(String, u16)>> {
         let groups = &self.resource["config"]["nodeGroupConf"];
@@ -395,17 +382,20 @@ impl Client {
         Ok(result)
     }
     async fn node(&self, gid: &str) -> Result<crate::auth::Tls> {
-        let mut chosen = None;
+        let mut kind = Failure::Network;
         for (host, port) in self.endpoints(Some(gid))? {
-            if let Ok(Ok(s)) =
-                tokio::time::timeout(Duration::from_secs(5), tls(&self.profile, &host, port)).await
+            match tokio::time::timeout(Duration::from_secs(5), tls(&self.profile, &host, port))
+                .await
             {
-                chosen = Some(s);
-                break;
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) if Failure::classify(&e) == Failure::Certificate => {
+                    kind = Failure::Certificate
+                }
+                _ => (),
             }
         }
 
-        chosen.context("no reachable aTrust tunnel node")
+        Err(kind.into())
     }
     fn group<'a>(&'a self, app: &'a Value) -> Result<&'a str> {
         text(&app["nodeGroupId"])
@@ -421,6 +411,14 @@ impl Client {
         }
         let mut io = self.node(group).await?;
         let vip = crate::l3::handshake(&mut io, &self.sid).await?;
+        if tunnels.values().any(|t| {
+            t.nets
+                .get(&false)
+                .is_some_and(|(_, ip)| *ip != IpAddr::V4(vip))
+        }) {
+            self.closed.cancel();
+            bail!("aTrust tunnel address changed; recreate session")
+        }
         let policy = Policy {
             sid: self.sid.clone(),
             connection: self.connection.clone(),
@@ -433,32 +431,30 @@ impl Client {
         tunnels.insert(group.into(), t.clone());
         Ok(t)
     }
+    pub async fn clear_dns(&self) {
+        for t in self.tunnels.lock().await.values() {
+            t.clear_dns();
+        }
+    }
+    pub fn failure(&self) -> Failure {
+        self.failure.get().copied().unwrap_or(Failure::Network)
+    }
+    async fn addresses(&self, h: &str) -> Result<Vec<IpAddr>> {
+        if let Ok(ip) = h.parse::<Ipv4Addr>() {
+            return Ok(vec![ip.into()]);
+        }
+        let ips = published(&self.resource, h);
+        if !ips.is_empty() {
+            return Ok(ips);
+        }
+        ensure!(!self.dns.is_empty(), Failure::Dns);
+        self.network(self.group(&Value::Null)?)
+            .await?
+            .resolve(h)
+            .await
+    }
     pub async fn packet(&self, h: &str, p: u16, proto: u8) -> Result<(Arc<Tunnel>, IpAddr)> {
-        let mut ips: Vec<IpAddr> = h
-            .parse::<Ipv4Addr>()
-            .ok()
-            .map(IpAddr::V4)
-            .into_iter()
-            .collect();
-        if ips.is_empty() {
-            for app in apps(&self.resource) {
-                for a in list(&app["addressList"]) {
-                    if matches_host(a["host"].as_str().unwrap_or_default(), h) {
-                        ips.extend(
-                            list(&a["ip"]).iter().filter_map(|ip| {
-                                ip.as_str()?.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
-                            }),
-                        )
-                    }
-                }
-            }
-        }
-        if ips.is_empty() {
-            let major = self.group(&Value::Null)?.to_owned();
-            ensure!(!self.dns.is_empty(), "VPN DNS unavailable");
-            ips = self.network(&major).await?.resolve(h).await?;
-        }
-        for ip in ips {
+        for ip in self.addresses(h).await? {
             if let Some(app) = allowed(&self.resource, ip, p, proto) {
                 return Ok((self.network(self.group(app)?).await?, ip));
             }
@@ -466,17 +462,57 @@ impl Client {
         bail!("no matching aTrust IP resource")
     }
     pub async fn dial(&self, h: &str, p: u16) -> Result<Stream> {
-        let Ok((app, a)) = self.find(h, p) else {
-            let (t, ip) = self.packet(h, p, 6).await?;
-            return Ok(Box::new(t.dial(&ip.to_string(), p).await?));
-        };
+        let canonical = h.trim_end_matches('.').to_ascii_lowercase();
+        let domain = canonical.parse::<IpAddr>().is_err();
+        let resource = tcp_resource(&self.resource, &canonical, p);
+        if let Some(app) = resource
+            && domain
+            && pretend(app)
+        {
+            return self.tcp(app, &canonical, p, None).await;
+        }
+        let mut error = anyhow::anyhow!("no matching aTrust TCP resource");
+        for ip in self.addresses(&canonical).await? {
+            let IpAddr::V4(v4) = ip else { continue };
+            let literal = ip.to_string();
+            let app = resource.or_else(|| tcp_resource(&self.resource, &literal, p));
+            let attempt = async {
+                if let Some(app) = app
+                    && app["enableTCPPrefL3"] != true
+                {
+                    return self
+                        .tcp(
+                            app,
+                            if resource.is_some() {
+                                &canonical
+                            } else {
+                                &literal
+                            },
+                            p,
+                            Some(v4),
+                        )
+                        .await;
+                }
+                let (t, _) = self.packet(&literal, p, 6).await?;
+                Ok(Box::new(t.dial(&literal, p).await?) as Stream)
+            }
+            .await;
+            match attempt {
+                Ok(s) => return Ok(s),
+                Err(e)
+                    if self.closed.is_cancelled()
+                        || Failure::classify(&e) == Failure::LoginRequired =>
+                {
+                    return Err(e);
+                }
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+    async fn tcp(&self, app: &Value, h: &str, p: u16, ip: Option<Ipv4Addr>) -> Result<Stream> {
         let mut s = self.node(self.group(app)?).await?;
         let dest = format!("{h}:{p}");
-        let ip = list(&a["ip"])
-            .iter()
-            .filter_map(|v| v.as_str()?.parse::<Ipv4Addr>().ok())
-            .next()
-            .or_else(|| h.parse().ok());
         let path = std::env::current_exe()?;
         let hash = hex::encode_upper(Sha256::digest(path.to_string_lossy().as_bytes()));
         let mut request = json!({"sid":self.sid,"appId":text(&app["id"])?,"url":format!("tcp://{dest}"),"deviceId":self.device,"connectionId":self.connection,"procHash":hash,"userName":self.username,"rcAppliedInfo":0,"lang":"en-US","destAddr":dest});
@@ -538,6 +574,16 @@ fn apps(res: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|g| list(&g["apps"]))
         .filter(|a| a["accessModel"] == "L3VPN")
 }
+// Published addressList IPs are also scoped IP resources in the Go client.
+// Keep protocol and port checks on the same entry that published each IP.
+fn matches_ip(a: &Value, ip: IpAddr) -> bool {
+    let key = a["host"].as_str().unwrap_or_default();
+    matches_host(key, &ip.to_string())
+        || (key.parse::<IpAddr>().is_err()
+            && list(&a["ip"])
+                .iter()
+                .any(|v| v.as_str().and_then(|s| s.parse::<IpAddr>().ok()) == Some(ip)))
+}
 pub fn allowed(res: &Value, ip: IpAddr, p: u16, proto: u8) -> Option<&Value> {
     let name = match proto {
         1 => "icmp",
@@ -550,7 +596,85 @@ pub fn allowed(res: &Value, ip: IpAddr, p: u16, proto: u8) -> Option<&Value> {
             && list(&app["addressList"]).iter().any(|a| {
                 (a["protocol"] == name || a["protocol"] == "all")
                     && (proto == 1 || matches_port(a["port"].as_str().unwrap_or_default(), p))
-                    && matches_host(a["host"].as_str().unwrap_or_default(), &ip.to_string())
+                    && matches_ip(a, ip)
             })
     })
+}
+fn pretend(app: &Value) -> bool {
+    app["enableTCPPrefL3"] != true && app["addrPretend"].as_bool().unwrap_or(true)
+}
+fn tcp_resource<'a>(res: &'a Value, h: &str, p: u16) -> Option<&'a Value> {
+    let ip = h.parse::<IpAddr>().ok();
+    let mut best = None;
+    let mut longest = 0;
+    for app in apps(res) {
+        for a in list(&app["addressList"]) {
+            if !(a["protocol"] == "tcp" || a["protocol"] == "all")
+                || !matches_port(a["port"].as_str().unwrap_or(""), p)
+            {
+                continue;
+            }
+            let key = a["host"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if let Some(ip) = ip {
+                if matches_ip(a, ip) {
+                    return Some(app);
+                }
+                continue;
+            }
+            if key.parse::<IpAddr>().is_ok() {
+                continue;
+            }
+            let base = key
+                .strip_prefix("*.")
+                .unwrap_or(&key)
+                .trim_start_matches('.');
+            if !base.is_empty()
+                && base.len() > longest
+                && (h == base || h.ends_with(&format!(".{base}")))
+            {
+                best = Some(app);
+                longest = base.len();
+            }
+        }
+    }
+    best
+}
+fn published(res: &Value, h: &str) -> Vec<IpAddr> {
+    let mut ips = vec![];
+    for a in apps(res).flat_map(|app| list(&app["addressList"])) {
+        if a["host"].as_str().is_some_and(|k| {
+            k.trim_end_matches('.')
+                .eq_ignore_ascii_case(h.trim_end_matches('.'))
+        }) {
+            for ip in list(&a["ip"])
+                .iter()
+                .filter_map(|v| v.as_str()?.parse::<Ipv4Addr>().ok())
+            {
+                if !ips.contains(&IpAddr::V4(ip)) {
+                    ips.push(ip.into())
+                }
+            }
+        }
+    }
+    ips
+}
+#[test]
+fn domain_resources() {
+    let res = json!({"appInfo":[{"apps":[
+        {"id":"broad","accessModel":"L3VPN","addressList":[{"protocol":"all","port":"1-65535","host":"*.test"}]},
+        {"id":"exact","accessModel":"L3VPN","addrPretend":false,"addressList":[{"protocol":"tcp","port":"22","host":"HOST.Test.","ip":["10.0.0.1"]},{"protocol":"tcp","port":"22","host":"host.test","ip":["10.0.0.2"]}]}
+    ]}]});
+    let a = tcp_resource(&res, "a.host.test", 22).unwrap();
+    assert_eq!(a["id"], "exact");
+    assert!(!pretend(a));
+    assert!(pretend(tcp_resource(&res, "host.test", 80).unwrap()));
+    assert!(tcp_resource(&res, "nottest", 22).is_none());
+    assert_eq!(published(&res, "Host.Test.").len(), 2);
+    assert_eq!(tcp_resource(&res, "10.0.0.1", 22).unwrap()["id"], "exact");
+    assert!(tcp_resource(&res, "10.0.0.1", 80).is_none());
+    assert!(published(&res, "sub.host.test").is_empty());
 }

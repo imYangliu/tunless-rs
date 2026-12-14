@@ -170,3 +170,72 @@ fn managed_ssh_alias_preserves_existing_config() {
     assert!(entry.install(root.path(), &config).is_err());
     assert_eq!(after, std::fs::read(&main).unwrap());
 }
+
+#[test]
+fn subcommand_contracts() {
+    use crate::cli::Cli;
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+    Cli::command().debug_assert();
+    for cmd in "setup add remove config profile service serve start stop restart status logs tray login logout connect disconnect reconnect proxy-command forward ping tcping doctor auth-info version".split_whitespace(){
+        let err=Cli::try_parse_from(["tunless",cmd,"--help"]).err().unwrap();
+        assert_eq!(err.kind(),ErrorKind::DisplayHelp);
+        assert!(err.to_string().contains(&format!("Usage: tunless {cmd}")));
+    }
+    for line in [
+        "status --config a",
+        "--config a status",
+        "config show --config a",
+        "profile --config a list",
+    ] {
+        let a =
+            Cli::try_parse_from(std::iter::once("tunless").chain(line.split_whitespace())).unwrap();
+        assert_eq!(a.config.unwrap(), std::path::Path::new("a"));
+    }
+    for line in [
+        "status --via a",
+        "start --json",
+        "status --count 2",
+        "status --json --text",
+        "logs --tail 0",
+        "forward --reverse --via v 0 22",
+        "doctor --ssh s --via v",
+        "proxy-command host 22",
+        "setup x --server y",
+        "profile list --yes",
+        "login --watch",
+        "ping --policy p localhost",
+        "version --fresh",
+        "config set x.listen 0 --json",
+    ] {
+        assert!(
+            Cli::try_parse_from(std::iter::once("tunless").chain(line.split_whitespace())).is_err(),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preserves_comments_across_cli_edits() {
+    use clap::Parser;
+    let root = isolated();
+    let path = root.path().join("settings.yaml");
+    let original = "# VPN profiles\nprofiles:  # keep heading\n  lab: {protocol: anyconnect, server: 'https://127.0.0.1'} # lab note\n\n# mixed\nlisteners:\n  local: {listen: '127.0.0.1:12345', via: lab}  # port note\n\n# unchanged section\npolicies: {test: {rules: []}}\n";
+    save(&path, original.as_bytes()).unwrap();
+    let edit = async |args: &str| {
+        let cmd = crate::cli::Cli::try_parse_from(
+            std::iter::once("tunless").chain(args.split_whitespace()),
+        )
+        .unwrap();
+        crate::setup::manage(cmd.command, &path).await.unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    };
+    let expected = original.replace("12345", "0");
+    assert_eq!(edit("config set lab.listen 0").await, expected);
+    for cmd in ["add", "setup"] {
+        let text=edit(&format!("{cmd} 127.0.0.1:9 --name new --listen 0 --protocol anyconnect --non-interactive --no-start --skip-login")).await;
+        for line in expected.lines() {
+            assert!(text.contains(line), "{line} missing from {text}");
+        }
+        assert_eq!(edit("remove new --yes").await, expected);
+    }
+}

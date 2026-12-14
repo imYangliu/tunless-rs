@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  check-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +22,30 @@ jobs:
       - run: cargo build --locked --release
       - run: python3 -B tests/smoke.py
       - run: python3 -B tests/gateways.py
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - run: ./target/release/tunless tray --self-test
+      - run: python3 -B tests/smoke.py
+      - run: python3 -B tests/gateways.py
+
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - run: .\target\release\tunless.exe tray --self-test
+      - run: python -B tests/smoke.py
